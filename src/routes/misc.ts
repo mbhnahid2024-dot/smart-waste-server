@@ -47,7 +47,15 @@ miscRouter.post('/upload', authenticate, upload.single('image'), asyncHandler(as
   if (!cloudinaryReady()) throw new HttpError(503, 'Image hosting is not configured on the server');
   const folder = FOLDERS.includes(String(req.query.folder)) ? String(req.query.folder) : 'waste';
   if (folder === 'categories' && req.user!.role !== 'admin') throw new HttpError(403, 'Only admin can upload category images');
-  const url = await uploadBuffer(req.file.buffer, folder);
+  let url: string;
+  try {
+    url = await uploadBuffer(req.file.buffer, folder);
+  } catch (e: any) {
+    // Cloudinary errors are plain objects, so show a clear message instead of a blank 500
+    const reason = e?.message || e?.error?.message || 'unknown error';
+    console.error('Cloudinary upload failed:', reason);
+    throw new HttpError(502, `Image upload failed: ${reason}. Check the CLOUDINARY_* values in the server .env`);
+  }
   res.status(201).json({ success: true, data: { url } });
 }));
 
@@ -106,8 +114,10 @@ miscRouter.post('/ai/chat', authenticate, asyncHandler(async (req, res) => {
   });
   const data: any = await r.json().catch(() => ({}));
   if (!r.ok) {
-    console.error('Gemini error', data?.error?.message);
-    throw new HttpError(502, 'The AI assistant is unavailable right now. Please try again.');
+    const reason = data?.error?.message || `status ${r.status}`;
+    console.error('Gemini error:', r.status, reason);
+    if (r.status === 429) throw new HttpError(429, 'AI quota reached. Please wait a minute and try again.');
+    throw new HttpError(502, `AI error: ${String(reason).slice(0, 180)}`);
   }
   const reply = data?.candidates?.[0]?.content?.parts?.map((p: any) => p.text).join('') || '';
   if (!reply) throw new HttpError(502, 'The AI assistant returned an empty answer. Please rephrase.');

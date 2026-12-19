@@ -18,5 +18,5 @@ export const env = {
   CLOUDINARY_API_KEY: get('CLOUDINARY_API_KEY'),
   CLOUDINARY_API_SECRET: get('CLOUDINARY_API_SECRET'),
   GEMINI_API_KEY: get('GEMINI_API_KEY'),
-  GEMINI_MODEL: get('GEMINI_MODEL', 'gemini-2.0-flash'),
+  GEMINI_MODEL: get('GEMINI_MODEL', 'gemini-2.5-flash'),
 };
