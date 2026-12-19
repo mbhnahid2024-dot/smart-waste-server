@@ -1,183 +1,416 @@
-import crypto from 'crypto';
-import { Router, Response } from 'express';
-import { authenticate, requireRole } from '../middleware/auth';
-import { env } from '../config/env';
-import { CollectionRequest } from '../models/CollectionRequest';
-import { Payment } from '../models/Payment';
-import { HttpError, asyncHandler } from '../utils/errors';
-import { oid, round2 } from '../utils/helpers';
-import { timelineEntry } from '../utils/workflow';
-import { notify } from '../utils/notify';
+import crypto from "crypto";
+import { Request, Response, Router } from "express";
+import Stripe from "stripe";
+import { authenticate, requireRole } from "../middleware/auth";
+import { connectDB } from "../config/db";
+import { env } from "../config/env";
+import { CollectionRequest } from "../models/CollectionRequest";
+import { Payment } from "../models/Payment";
+import { HttpError, asyncHandler } from "../utils/errors";
+import { oid, round2 } from "../utils/helpers";
+import { timelineEntry } from "../utils/workflow";
+import { notify } from "../utils/notify";
 
 export const paymentsRouter = Router();
 
-const GATEWAY = env.SSL_IS_LIVE ? 'https://securepay.sslcommerz.com' : 'https://sandbox.sslcommerz.com';
-const newTranId = () => `SW${Date.now()}${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-const clientRedirect = (res: Response, result: string, tran?: string) =>
-  res.redirect(303, `${env.CLIENT_URL}/dashboard/payments?result=${result}${tran ? `&tran=${tran}` : ''}`);
+// The secret key stays on the server only.
+const stripe = env.STRIPE_SECRET_KEY ? new Stripe(env.STRIPE_SECRET_KEY) : null;
+const toMinor = (amount: number) => Math.round(amount * 100); // Stripe uses the smallest currency unit
+const newTranId = () =>
+  `SW${Date.now()}${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
+const stripeReady = () => !!(stripe && env.STRIPE_WEBHOOK_SECRET);
 
-// Marks request as PAID. Safe to call twice: only one call can win.
-async function markRequestPaid(requestId: any, customerId: string, amount: number) {
+// Marks the request as PAID. Safe to call twice: only one call can win.
+async function markRequestPaid(
+  requestId: any,
+  customerId: string,
+  amount: number,
+) {
   const r = await CollectionRequest.findOneAndUpdate(
-    { _id: requestId, status: 'AWAITING_PAYMENT', paymentStatus: { $ne: 'PAID' } },
-    { status: 'PAID', paymentStatus: 'PAID', $push: { timeline: timelineEntry('PAID', `Payment of ${amount} BDT verified`) } },
-    { new: true }
+    {
+      _id: requestId,
+      status: "AWAITING_PAYMENT",
+      paymentStatus: { $ne: "PAID" },
+    },
+    {
+      status: "PAID",
+      paymentStatus: "PAID",
+      $push: {
+        timeline: timelineEntry("PAID", `Payment of ${amount} verified`),
+      },
+    },
+    { new: true },
   );
   if (r) {
-    await notify(customerId, 'Payment successful', `Payment for ${r.requestNumber} was received.`, `/dashboard/requests/${r._id}`);
-    await notify(r.operator, 'Payment received', `${r.requestNumber} is paid. You can record recycling now.`, `/operator/requests/${r._id}`);
+    await notify(
+      customerId,
+      "Payment successful",
+      `Payment for ${r.requestNumber} was received.`,
+      `/dashboard/requests/${r._id}`,
+    );
+    await notify(
+      r.operator,
+      "Payment received",
+      `${r.requestNumber} is paid. You can record recycling now.`,
+      `/operator/requests/${r._id}`,
+    );
+  } else {
+    console.error(
+      "Payment confirmed but request was not in AWAITING_PAYMENT:",
+      String(requestId),
+    );
   }
   return r;
 }
 
 async function loadPayableRequest(requestId: string, customerId: string) {
-  const doc = await CollectionRequest.findOne({ _id: oid(requestId, 'request'), customer: customerId });
-  if (!doc) throw new HttpError(404, 'Request not found');
-  if (doc.status !== 'AWAITING_PAYMENT' || !doc.finalFee) throw new HttpError(409, 'This request is not awaiting payment');
-  if (doc.paymentStatus === 'PAID' || (await Payment.exists({ request: doc._id, status: 'PAID' }))) {
-    throw new HttpError(409, 'This request has already been paid');
+  const doc = await CollectionRequest.findOne({
+    _id: oid(requestId, "request"),
+    customer: customerId,
+  });
+  if (!doc) throw new HttpError(404, "Request not found");
+  if (doc.status !== "AWAITING_PAYMENT" || !doc.finalFee)
+    throw new HttpError(409, "This request is not awaiting payment");
+  if (
+    doc.paymentStatus === "PAID" ||
+    (await Payment.exists({ request: doc._id, status: "PAID" }))
+  ) {
+    throw new HttpError(409, "This request has already been paid");
   }
   return doc;
 }
 
-// ---------- Start a real SSLCommerz payment ----------
-paymentsRouter.post('/init/:requestId', authenticate, requireRole('customer'), asyncHandler(async (req, res) => {
-  if (!env.SSL_STORE_ID || !env.SSL_STORE_PASSWORD) throw new HttpError(503, 'SSLCommerz is not configured on the server');
-  const doc = await loadPayableRequest(req.params.requestId, req.user!.id);
-
-  // old unfinished attempts are closed, so retry always works
-  await Payment.updateMany({ request: doc._id, status: 'PENDING' }, { status: 'CANCELLED' });
-  const amount = round2(doc.finalFee!);
-  const pay = await Payment.create({
-    request: doc._id, requestNumber: doc.requestNumber, customer: req.user!.id,
-    tranId: newTranId(), amount, method: 'SSLCommerz', mode: 'GATEWAY', status: 'PENDING',
+// Closes unfinished Stripe attempts for a request. Returns true if one is already paid and waiting for its webhook.
+async function cancelPendingAttempts(requestId: any): Promise<boolean> {
+  const pending = await Payment.find({
+    request: requestId,
+    status: "PENDING",
+    mode: "GATEWAY",
   });
-  doc.paymentStatus = 'PENDING';
-  await doc.save();
-
-  const form = new URLSearchParams({
-    store_id: env.SSL_STORE_ID, store_passwd: env.SSL_STORE_PASSWORD,
-    total_amount: String(amount), currency: 'BDT', tran_id: pay.tranId,
-    success_url: `${env.SERVER_URL}/api/payments/success`,
-    fail_url: `${env.SERVER_URL}/api/payments/fail`,
-    cancel_url: `${env.SERVER_URL}/api/payments/cancel`,
-    ipn_url: `${env.SERVER_URL}/api/payments/ipn`,
-    shipping_method: 'NO', product_name: `Waste collection ${doc.requestNumber}`,
-    product_category: 'Service', product_profile: 'general',
-    cus_name: doc.customerName || 'Customer', cus_email: doc.customerEmail || 'customer@example.com',
-    cus_add1: doc.address, cus_city: doc.city || 'Dhaka', cus_country: 'Bangladesh',
-    cus_phone: doc.customerPhone || '01700000000',
-  });
-  const r = await fetch(`${GATEWAY}/gwprocess/v4/api.php`, {
-    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: form,
-  });
-  const data: any = await r.json().catch(() => ({}));
-  if (!data?.GatewayPageURL) {
-    pay.status = 'FAILED';
-    pay.gatewayResponse = { reason: data?.failedreason || 'No gateway URL' };
-    await pay.save();
-    doc.paymentStatus = 'FAILED';
-    await doc.save();
-    throw new HttpError(502, data?.failedreason || 'Could not start the payment session');
-  }
-  res.json({ success: true, data: { url: data.GatewayPageURL, tranId: pay.tranId } });
-}));
-
-// ---------- Server-side verification with SSLCommerz ----------
-async function verifyAndConfirm(tranId: string, valId: string) {
-  const pay = await Payment.findOne({ tranId });
-  if (!pay) return { ok: false, code: 'unknown' };
-  if (pay.status === 'PAID') return { ok: true, code: 'already', pay }; // duplicate callback
-
-  const url = `${GATEWAY}/validator/api/validationserverAPI.php?val_id=${encodeURIComponent(valId)}` +
-    `&store_id=${encodeURIComponent(env.SSL_STORE_ID)}&store_passwd=${encodeURIComponent(env.SSL_STORE_PASSWORD)}&format=json`;
-  const v: any = await fetch(url).then((r) => r.json()).catch(() => null);
-
-  const valid = v && ['VALID', 'VALIDATED'].includes(v.status) && v.tran_id === pay.tranId &&
-    v.currency_type === 'BDT' && Math.abs(Number(v.amount) - pay.amount) < 0.01;
-  if (!valid) {
-    if (pay.status === 'PENDING') {
-      pay.status = 'FAILED'; pay.gatewayResponse = v || { error: 'verification failed' };
-      await pay.save();
-      await CollectionRequest.updateOne({ _id: pay.request, paymentStatus: { $ne: 'PAID' } }, { paymentStatus: 'FAILED' });
+  for (const p of pending) {
+    if (stripe && p.sessionId) {
+      try {
+        const s = await stripe.checkout.sessions.retrieve(p.sessionId);
+        if (s.status === "complete") return true; // customer already paid, webhook will confirm
+        if (s.status === "open")
+          await stripe.checkout.sessions.expire(p.sessionId);
+      } catch (e: any) {
+        console.error("Could not expire Stripe session:", e?.message);
+      }
     }
-    return { ok: false, code: 'invalid' };
-  }
-
-  try {
-    // only a PENDING payment can become PAID; the unique partial index blocks a 2nd PAID per request
-    const claimed = await Payment.findOneAndUpdate(
-      { _id: pay._id, status: 'PENDING' },
-      { status: 'PAID', verified: true, valId, bankTranId: v.bank_tran_id, cardType: v.card_type, paidAt: new Date(), gatewayResponse: v },
-      { new: true }
+    await Payment.updateOne(
+      { _id: p._id, status: "PENDING" },
+      { status: "CANCELLED" },
     );
-    if (!claimed) return { ok: true, code: 'already', pay };
+  }
+  if (pending.length) {
+    await CollectionRequest.updateOne(
+      { _id: requestId, paymentStatus: { $ne: "PAID" } },
+      { paymentStatus: "UNPAID" },
+    );
+  }
+  return false;
+}
+
+// ---------- 1) Create a Stripe Checkout Session (server side) ----------
+paymentsRouter.post(
+  "/checkout/:requestId",
+  authenticate,
+  requireRole("customer"),
+  asyncHandler(async (req, res) => {
+    if (!stripe || !env.STRIPE_WEBHOOK_SECRET)
+      throw new HttpError(503, "Stripe is not configured on the server");
+    const doc = await loadPayableRequest(req.params.requestId, req.user!.id);
+    if (await cancelPendingAttempts(doc._id))
+      throw new HttpError(
+        409,
+        "A payment for this request is being processed. Please wait a moment.",
+      );
+
+    const amount = round2(doc.finalFee!); // always from the database, never from the browser
+    const pay = await Payment.create({
+      request: doc._id,
+      requestNumber: doc.requestNumber,
+      customer: req.user!.id,
+      tranId: newTranId(),
+      amount,
+      method: "Stripe",
+      mode: "GATEWAY",
+      status: "PENDING",
+    });
+
+    try {
+      const session = await stripe.checkout.sessions.create({
+        mode: "payment",
+        client_reference_id: String(doc._id),
+        customer_email: doc.customerEmail || undefined,
+        line_items: [
+          {
+            quantity: 1,
+            price_data: {
+              currency: env.STRIPE_CURRENCY,
+              unit_amount: toMinor(amount),
+              product_data: { name: `Waste collection ${doc.requestNumber}` },
+            },
+          },
+        ],
+        metadata: {
+          paymentId: String(pay._id),
+          requestId: String(doc._id),
+          tranId: pay.tranId,
+        },
+        success_url: `${env.CLIENT_URL}/dashboard/payments?result=success&request=${doc._id}`,
+        cancel_url: `${env.CLIENT_URL}/dashboard/requests/${doc._id}?result=cancelled`,
+      });
+      pay.sessionId = session.id;
+      await pay.save();
+      doc.paymentStatus = "PENDING";
+      await doc.save();
+      res.json({
+        success: true,
+        data: { url: session.url, tranId: pay.tranId },
+      });
+    } catch (e: any) {
+      pay.status = "FAILED";
+      pay.gatewayResponse = { error: e?.message };
+      await pay.save();
+      doc.paymentStatus = "FAILED";
+      await doc.save();
+      console.error("Stripe checkout error:", e?.message);
+      throw new HttpError(
+        502,
+        `Stripe error: ${String(e?.message || "could not start payment").slice(0, 200)}`,
+      );
+    }
+  }),
+);
+
+// ---------- 2) Customer came back from Stripe and pressed Cancel ----------
+paymentsRouter.post(
+  "/cancel/:requestId",
+  authenticate,
+  requireRole("customer"),
+  asyncHandler(async (req, res) => {
+    const doc = await CollectionRequest.findOne({
+      _id: oid(req.params.requestId, "request"),
+      customer: req.user!.id,
+    });
+    if (!doc) throw new HttpError(404, "Request not found");
+    await cancelPendingAttempts(doc._id);
+    res.json({
+      success: true,
+      message: "Payment cancelled. You can try again anytime.",
+    });
+  }),
+);
+
+// ---------- 3) Frontend polls this to see the REAL status (set only by the webhook) ----------
+paymentsRouter.get(
+  "/status/:requestId",
+  authenticate,
+  requireRole("customer"),
+  asyncHandler(async (req, res) => {
+    const doc = await CollectionRequest.findOne({
+      _id: oid(req.params.requestId, "request"),
+      customer: req.user!.id,
+    }).select("requestNumber status paymentStatus");
+    if (!doc) throw new HttpError(404, "Request not found");
+    res.json({
+      success: true,
+      data: {
+        requestNumber: doc.requestNumber,
+        status: doc.status,
+        paymentStatus: doc.paymentStatus,
+      },
+    });
+  }),
+);
+
+paymentsRouter.get("/config", (_req, res) => {
+  res.json({
+    success: true,
+    data: { gatewayConfigured: stripeReady(), demoEnabled: env.DEMO_PAYMENT },
+  });
+});
+
+// ---------- 4) Stripe webhook: the ONLY place a Stripe payment becomes PAID ----------
+async function findPayment(session: Stripe.Checkout.Session) {
+  const bySession = await Payment.findOne({ sessionId: session.id });
+  if (bySession) return bySession;
+  const id = session.metadata?.paymentId;
+  return id && /^[a-f\d]{24}$/i.test(id) ? Payment.findById(id) : null;
+}
+
+async function confirmPaid(
+  pay: any,
+  session: Stripe.Checkout.Session,
+  eventId: string,
+) {
+  if (pay.status === "PAID") return; // duplicate event: nothing to do
+  if (
+    session.amount_total !== toMinor(pay.amount) ||
+    (session.currency || "").toLowerCase() !== env.STRIPE_CURRENCY
+  ) {
+    console.error(
+      "Stripe amount/currency mismatch for payment",
+      String(pay._id),
+      session.amount_total,
+      session.currency,
+    );
+    await Payment.updateOne(
+      { _id: pay._id, status: { $ne: "PAID" } },
+      {
+        status: "FAILED",
+        gatewayResponse: {
+          error: "Amount or currency mismatch",
+          amount_total: session.amount_total,
+          currency: session.currency,
+        },
+      },
+    );
+    return;
+  }
+  try {
+    const claimed = await Payment.findOneAndUpdate(
+      { _id: pay._id, status: { $in: ["PENDING", "CANCELLED", "FAILED"] } },
+      {
+        status: "PAID",
+        verified: true,
+        paidAt: new Date(),
+        sessionId: session.id,
+        eventId,
+        paymentIntentId:
+          typeof session.payment_intent === "string"
+            ? session.payment_intent
+            : session.payment_intent?.id,
+        cardType: session.payment_method_types?.[0],
+        gatewayResponse: {
+          sessionId: session.id,
+          payment_status: session.payment_status,
+          amount_total: session.amount_total,
+          currency: session.currency,
+        },
+      },
+      { new: true },
+    );
+    if (!claimed) return;
     await markRequestPaid(pay.request, pay.customer, pay.amount);
-    return { ok: true, code: 'paid', pay: claimed };
   } catch (e: any) {
-    if (e?.code === 11000) return { ok: true, code: 'already', pay };
+    if (e?.code === 11000) return; // another PAID payment already exists for this request
     throw e;
   }
 }
 
-// SSLCommerz posts to these URLs (browser redirect) - GET is also accepted.
-paymentsRouter.all('/success', asyncHandler(async (req, res) => {
-  const p = { ...(req.query as any), ...(req.body || {}) };
-  if (!p.tran_id || !p.val_id) return clientRedirect(res, 'failed');
-  const r = await verifyAndConfirm(String(p.tran_id), String(p.val_id));
-  clientRedirect(res, r.ok ? 'success' : 'failed', String(p.tran_id));
-}));
-
-async function closeAttempt(tranId: string, status: 'FAILED' | 'CANCELLED') {
-  const pay = await Payment.findOneAndUpdate({ tranId, status: 'PENDING' }, { status });
-  if (pay) {
-    // a failed/cancelled attempt never marks the request as paid; customer can retry
+async function closeAttempt(pay: any, status: "FAILED" | "CANCELLED") {
+  if (pay.status !== "PENDING") return;
+  await Payment.updateOne({ _id: pay._id, status: "PENDING" }, { status });
+  const stillActive = await Payment.exists({
+    request: pay.request,
+    status: { $in: ["PENDING", "PAID"] },
+  });
+  if (!stillActive) {
     await CollectionRequest.updateOne(
-      { _id: pay.request, paymentStatus: { $ne: 'PAID' } },
-      { paymentStatus: status === 'FAILED' ? 'FAILED' : 'UNPAID' }
+      { _id: pay.request, paymentStatus: { $ne: "PAID" } },
+      { paymentStatus: status === "FAILED" ? "FAILED" : "UNPAID" },
     );
   }
 }
-paymentsRouter.all('/fail', asyncHandler(async (req, res) => {
-  const t = String({ ...(req.query as any), ...(req.body || {}) }.tran_id || '');
-  if (t) await closeAttempt(t, 'FAILED');
-  clientRedirect(res, 'failed', t);
-}));
-paymentsRouter.all('/cancel', asyncHandler(async (req, res) => {
-  const t = String({ ...(req.query as any), ...(req.body || {}) }.tran_id || '');
-  if (t) await closeAttempt(t, 'CANCELLED');
-  clientRedirect(res, 'cancelled', t);
-}));
 
-// Server-to-server notification from SSLCommerz (same verification, no redirect)
-paymentsRouter.post('/ipn', asyncHandler(async (req, res) => {
-  const p = req.body || {};
-  if (p.tran_id && p.val_id && ['VALID', 'VALIDATED'].includes(p.status)) {
-    await verifyAndConfirm(String(p.tran_id), String(p.val_id));
+async function handleEvent(event: Stripe.Event) {
+  switch (event.type) {
+    case "checkout.session.completed":
+    case "checkout.session.async_payment_succeeded": {
+      const session = event.data.object as Stripe.Checkout.Session;
+      const pay = await findPayment(session);
+      if (!pay)
+        return console.error(
+          "Webhook: payment not found for session",
+          session.id,
+        );
+      if (session.payment_status === "paid")
+        await confirmPaid(pay, session, event.id);
+      break; // "unpaid" = delayed method still processing; wait for async_payment_succeeded
+    }
+    case "checkout.session.async_payment_failed": {
+      const pay = await findPayment(
+        event.data.object as Stripe.Checkout.Session,
+      );
+      if (pay) await closeAttempt(pay, "FAILED");
+      break;
+    }
+    case "checkout.session.expired": {
+      const pay = await findPayment(
+        event.data.object as Stripe.Checkout.Session,
+      );
+      if (pay) await closeAttempt(pay, "CANCELLED");
+      break;
+    }
+    default:
+      break; // other events are ignored
   }
-  res.json({ received: true });
-}));
+}
+
+// Mounted in app.ts with express.raw() BEFORE express.json(): Stripe needs the untouched body.
+export async function stripeWebhook(req: Request, res: Response) {
+  if (!stripe || !env.STRIPE_WEBHOOK_SECRET)
+    return res.status(503).json({ message: "Stripe is not configured" });
+  const signature = req.headers["stripe-signature"];
+  if (!signature)
+    return res.status(400).json({ message: "Missing Stripe signature" });
+
+  let event: Stripe.Event;
+  try {
+    event = stripe.webhooks.constructEvent(
+      req.body,
+      signature,
+      env.STRIPE_WEBHOOK_SECRET,
+    );
+  } catch {
+    return res.status(400).json({ message: "Invalid Stripe signature" });
+  }
+  try {
+    await connectDB();
+    await handleEvent(event);
+    return res.json({ received: true });
+  } catch (e: any) {
+    console.error("Webhook processing failed:", e?.message);
+    return res.status(500).json({ message: "Webhook processing failed" }); // Stripe will retry
+  }
+}
 
 // ---------- DEMO payment (simulated). Only works when DEMO_PAYMENT=true ----------
-paymentsRouter.post('/demo/:requestId', authenticate, requireRole('customer'), asyncHandler(async (req, res) => {
-  if (!env.DEMO_PAYMENT) throw new HttpError(403, 'Demo payment is disabled');
-  const doc = await loadPayableRequest(req.params.requestId, req.user!.id);
-  await Payment.updateMany({ request: doc._id, status: 'PENDING' }, { status: 'CANCELLED' });
-  const amount = round2(doc.finalFee!);
-  try {
-    await Payment.create({
-      request: doc._id, requestNumber: doc.requestNumber, customer: req.user!.id,
-      tranId: `DEMO-${newTranId()}`, amount, method: 'DEMO (simulated)', mode: 'DEMO',
-      status: 'PAID', verified: false, paidAt: new Date(), gatewayResponse: { note: 'Simulated payment. Not verified by SSLCommerz.' },
+paymentsRouter.post(
+  "/demo/:requestId",
+  authenticate,
+  requireRole("customer"),
+  asyncHandler(async (req, res) => {
+    if (!env.DEMO_PAYMENT) throw new HttpError(403, "Demo payment is disabled");
+    const doc = await loadPayableRequest(req.params.requestId, req.user!.id);
+    await cancelPendingAttempts(doc._id);
+    const amount = round2(doc.finalFee!);
+    try {
+      await Payment.create({
+        request: doc._id,
+        requestNumber: doc.requestNumber,
+        customer: req.user!.id,
+        tranId: `DEMO-${newTranId()}`,
+        amount,
+        method: "DEMO (simulated)",
+        mode: "DEMO",
+        status: "PAID",
+        verified: false,
+        paidAt: new Date(),
+        gatewayResponse: { note: "Simulated payment. Not verified by Stripe." },
+      });
+    } catch (e: any) {
+      if (e?.code === 11000)
+        throw new HttpError(409, "This request has already been paid");
+      throw e;
+    }
+    await markRequestPaid(doc._id, req.user!.id, amount);
+    res.json({
+      success: true,
+      message: "Demo payment recorded (simulated, not a real transaction)",
     });
-  } catch (e: any) {
-    if (e?.code === 11000) throw new HttpError(409, 'This request has already been paid');
-    throw e;
-  }
-  await markRequestPaid(doc._id, req.user!.id, amount);
-  res.json({ success: true, message: 'Demo payment recorded (simulated, not a real transaction)' });
-}));
-
-paymentsRouter.get('/config', (_req, res) => {
-  res.json({ success: true, data: { gatewayConfigured: !!(env.SSL_STORE_ID && env.SSL_STORE_PASSWORD), demoEnabled: env.DEMO_PAYMENT } });
-});
+  }),
+);
