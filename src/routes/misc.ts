@@ -7,6 +7,8 @@ import { Notification } from '../models/Notification';
 import { Category } from '../models/Category';
 import { HttpError, asyncHandler } from '../utils/errors';
 import { oid, pageMeta, paging } from '../utils/helpers';
+import { usersCol } from '../config/db';
+import { Types } from 'mongoose';
 import { cloudinaryReady, uploadBuffer } from '../utils/cloudinary';
 
 export const miscRouter = Router();
@@ -15,6 +17,19 @@ export const miscRouter = Router();
 miscRouter.get('/me', authenticate, (req, res) => {
   res.json({ success: true, data: req.user });
 });
+
+// ---------- Profile (any role). Role and email can never be changed here ----------
+miscRouter.patch('/profile', authenticate, asyncHandler(async (req, res) => {
+  const body = z.object({
+    name: z.string().trim().min(2).max(80),
+    phone: z.string().trim().regex(/^[+\d][\d\s-]{6,17}$/, 'Invalid phone number'),
+    image: z.string().url().optional().or(z.literal('')),
+  }).parse(req.body);
+  const set: any = { name: body.name, phone: body.phone, updatedAt: new Date() };
+  if (body.image !== undefined) set.image = body.image;
+  await usersCol().updateOne({ _id: new Types.ObjectId(req.user!.id) } as any, { $set: set });
+  res.json({ success: true, message: 'Profile updated' });
+}));
 
 // ---------- Image upload (JPG/PNG/WEBP, max 5MB) ----------
 const upload = multer({
