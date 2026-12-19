@@ -80,7 +80,7 @@ async function loadPayableRequest(requestId: string, customerId: string) {
   return doc;
 }
 
-// Closes unfinished Stripe attempts for a request. Returns true if one is already paid and waiting for its webhook.
+// Closes unfinished Stripe attempts for a request. Returns true if one is already paid and waiting for confirmation.
 async function cancelPendingAttempts(requestId: any): Promise<boolean> {
   const pending = await Payment.find({
     request: requestId,
@@ -91,7 +91,7 @@ async function cancelPendingAttempts(requestId: any): Promise<boolean> {
     if (stripe && p.sessionId) {
       try {
         const s = await stripe.checkout.sessions.retrieve(p.sessionId);
-        if (s.status === "complete") return true; // customer already paid, webhook will confirm
+        if (s.status === "complete") return true; // customer already paid, confirmation will follow
         if (s.status === "open")
           await stripe.checkout.sessions.expire(p.sessionId);
       } catch (e: any) {
@@ -134,6 +134,7 @@ paymentsRouter.post(
       customer: req.user!.id,
       tranId: newTranId(),
       amount,
+      currency: env.STRIPE_CURRENCY,
       method: "Stripe",
       mode: "GATEWAY",
       status: "PENDING",
@@ -204,7 +205,7 @@ paymentsRouter.post(
   }),
 );
 
-// ---------- 3) Frontend polls this to see the REAL status (set only by the webhook) ----------
+// ---------- 3) Read-only status of a request's payment ----------
 paymentsRouter.get(
   "/status/:requestId",
   authenticate,
@@ -233,7 +234,7 @@ paymentsRouter.get("/config", (_req, res) => {
   });
 });
 
-// ---------- 4) Stripe webhook: the ONLY place a Stripe payment becomes PAID ----------
+// ---------- 4) Confirming a payment (used by the webhook AND the server-side check) ----------
 async function findPayment(session: Stripe.Checkout.Session) {
   const bySession = await Payment.findOne({ sessionId: session.id });
   if (bySession) return bySession;
@@ -249,7 +250,8 @@ async function confirmPaid(
   if (pay.status === "PAID") return; // duplicate event: nothing to do
   if (
     session.amount_total !== toMinor(pay.amount) ||
-    (session.currency || "").toLowerCase() !== env.STRIPE_CURRENCY
+    (session.currency || "").toLowerCase() !==
+      (pay.currency || env.STRIPE_CURRENCY)
   ) {
     console.error(
       "Stripe amount/currency mismatch for payment",
@@ -377,6 +379,65 @@ export async function stripeWebhook(req: Request, res: Response) {
     return res.status(500).json({ message: "Webhook processing failed" }); // Stripe will retry
   }
 }
+
+// ---------- 5) Backup check: ask Stripe directly if the session was paid ----------
+// Used when the customer returns from Stripe. Stripe is the source of truth, not the browser.
+paymentsRouter.post(
+  "/confirm/:requestId",
+  authenticate,
+  requireRole("customer"),
+  asyncHandler(async (req, res) => {
+    if (!stripe)
+      throw new HttpError(503, "Stripe is not configured on the server");
+    const doc = await CollectionRequest.findOne({
+      _id: oid(req.params.requestId, "request"),
+      customer: req.user!.id,
+    }).select("status paymentStatus");
+    if (!doc) throw new HttpError(404, "Request not found");
+    if (doc.paymentStatus === "PAID")
+      return res.json({
+        success: true,
+        data: {
+          paid: true,
+          status: doc.status,
+          paymentStatus: doc.paymentStatus,
+        },
+      });
+
+    const attempts = await Payment.find({
+      request: doc._id,
+      mode: "GATEWAY",
+      sessionId: { $exists: true, $ne: null },
+      status: { $ne: "PAID" },
+    })
+      .sort({ createdAt: -1 })
+      .limit(5);
+    for (const pay of attempts) {
+      try {
+        const session = await stripe.checkout.sessions.retrieve(
+          pay.sessionId as string,
+        );
+        if (session.payment_status === "paid") {
+          await confirmPaid(pay, session, `verify_${session.id}`); // same safe, idempotent logic as the webhook
+          break;
+        }
+      } catch (e: any) {
+        console.error("Stripe verify failed:", e?.message);
+      }
+    }
+    const fresh = await CollectionRequest.findById(doc._id).select(
+      "status paymentStatus",
+    );
+    res.json({
+      success: true,
+      data: {
+        paid: fresh?.paymentStatus === "PAID",
+        status: fresh?.status,
+        paymentStatus: fresh?.paymentStatus,
+      },
+    });
+  }),
+);
 
 // ---------- DEMO payment (simulated). Only works when DEMO_PAYMENT=true ----------
 paymentsRouter.post(
