@@ -12,30 +12,48 @@ export const app = express();
 app.use(helmet());
 app.use(cors({ origin: env.CLIENT_URL, credentials: true }));
 
-// Stripe webhook needs the RAW body to check the signature, so it must come BEFORE express.json()
+// Health check: does not require MongoDB
+app.get("/", (_req, res) => {
+  res.json({
+    name: "Smart Waste Server",
+    status: "ok",
+  });
+});
+
+// Stripe webhook requires raw request body
 app.post(
   "/api/payments/webhook",
   express.raw({ type: "application/json" }),
+  async (req, res, next) => {
+    try {
+      await connectDB();
+      next();
+    } catch (error) {
+      next(error);
+    }
+  },
   stripeWebhook,
 );
 
 app.use(express.json({ limit: "1mb" }));
 
-// Make sure MongoDB is connected before any route runs (works on Vercel too)
-app.use(async (_req, _res, next) => {
+// Connect MongoDB before API routes
+app.use("/api", async (_req, _res, next) => {
   try {
     await connectDB();
     next();
-  } catch (e) {
-    next(e);
+  } catch (error) {
+    next(error);
   }
 });
 
-app.get("/", (_req, res) =>
-  res.json({ name: "Smart Waste Server", status: "ok" }),
-);
 app.use("/api", api);
-app.use((_req, res) =>
-  res.status(404).json({ success: false, message: "Route not found" }),
-);
+
+app.use((_req, res) => {
+  res.status(404).json({
+    success: false,
+    message: "Route not found",
+  });
+});
+
 app.use(errorHandler);
